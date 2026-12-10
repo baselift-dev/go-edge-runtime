@@ -1,0 +1,1 @@
+{"nodeModulesDir": "manual", "imports": {"value": "./dep.ts"}, "scopes": {"./sub/": {"value": "./alternate.ts"}}}

@@ -1,0 +1,10 @@
+--- a/runtime/worker.rs
++++ b/runtime/worker.rs
+@@ -696,6 +696,7 @@ impl MainWorker {
+ 
+   pub fn bootstrap(&mut self, options: BootstrapOptions) {
+     let _cpu = Meter::enter(&self.resource_meter, false);
++    self.js_runtime.install_go_edge_runtime_init();
+     // Setup bootstrap options for ops.
+     {
+       let op_state = self.js_runtime.op_state();

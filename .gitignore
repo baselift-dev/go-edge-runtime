@@ -1,0 +1,6 @@
+.cache/
+bin/
+.env
+*.log
+__pycache__/
+reports/tls/

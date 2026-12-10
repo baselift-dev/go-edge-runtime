@@ -1,0 +1,1102 @@
+diff --git a/cli/args/mod.rs b/cli/args/mod.rs
+index 314c0ff..64f75a0 100644
+--- a/cli/args/mod.rs
++++ b/cli/args/mod.rs
+@@ -62,6 +62,8 @@ use deno_runtime::deno_tls::rustls;
+ use deno_runtime::deno_tls::rustls::RootCertStore;
+ use deno_runtime::deno_tls::rustls_pemfile;
+ use deno_runtime::deno_tls::webpki_roots;
++use deno_runtime::inspector_server::go_edge_inspector_control_install;
++use deno_runtime::inspector_server::go_edge_inspector_control_write;
+ use deno_runtime::inspector_server::InspectorServer;
+ use deno_terminal::colors;
+ use dotenvy::from_filename;
+@@ -1262,13 +1264,74 @@ impl CliOptions {
+   pub fn resolve_inspector_server(
+     &self,
+   ) -> Result<Option<InspectorServer>, AnyError> {
+-    let maybe_inspect_host = self
++    let requested = self
+       .flags
+       .inspect
+-      .or(self.flags.inspect_brk)
+-      .or(self.flags.inspect_wait);
++      .map(|host| ("inspect", host))
++      .or_else(|| self.flags.inspect_brk.map(|host| ("inspect-brk", host)))
++      .or_else(|| self.flags.inspect_wait.map(|host| ("inspect-wait", host)));
++
++    let go_host_enabled = [
++      "GO_EDGE_ENGINE_INSPECT_ADDR",
++      "GO_EDGE_ENGINE_INSPECT_MODE",
++      "GO_EDGE_ENGINE_INSPECT_MAIN",
++      "GO_EDGE_ENGINE_INSPECT_FD",
++    ]
++    .iter()
++    .any(|name| std::env::var_os(name).is_some());
++
++    if go_host_enabled {
++      let address = std::env::var("GO_EDGE_ENGINE_INSPECT_ADDR")
++        .context("invalid Go host inspector address")?;
++      let expected_host = address
++        .parse::<SocketAddr>()
++        .context("invalid Go host inspector address")?;
++      let mode = std::env::var("GO_EDGE_ENGINE_INSPECT_MODE")
++        .context("invalid Go host inspector mode")?;
++      let main_module = std::env::var("GO_EDGE_ENGINE_INSPECT_MAIN")
++        .context("invalid Go host inspector main module")?;
++      if main_module.contains('\r') || main_module.contains('\n') {
++        bail!("invalid Go host inspector main module");
++      }
++      let Some((requested_mode, host)) = requested else {
++        bail!("Go host inspector flag is missing");
++      };
++      if mode != requested_mode || host != expected_host {
++        bail!("Go host inspector flag does not match its private configuration");
++      }
++      let fd = std::env::var("GO_EDGE_ENGINE_INSPECT_FD")
++        .context("invalid Go host inspector control descriptor")?
++        .parse::<i32>()
++        .context("invalid Go host inspector control descriptor")?;
++      for name in [
++        "GO_EDGE_ENGINE_INSPECT_ADDR",
++        "GO_EDGE_ENGINE_INSPECT_MODE",
++        "GO_EDGE_ENGINE_INSPECT_MAIN",
++        "GO_EDGE_ENGINE_INSPECT_FD",
++      ] {
++        std::env::remove_var(name);
++      }
++      go_edge_inspector_control_install(fd)?;
++      let server = InspectorServer::new(
++        host,
++        version::DENO_VERSION_INFO.user_agent,
++      )?;
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_MAIN {main_module}"),
++        false,
++      )?;
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_PROTOCOL v5 {mode}"),
++        false,
++      )?;
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_ADDR {}", server.host),
++        mode == "inspect",
++      )?;
++      return Ok(Some(server));
++    }
+ 
+-    let Some(host) = maybe_inspect_host else {
++    let Some((_, host)) = requested else {
+       return Ok(None);
+     };
+ 
+diff --git a/cli/main.rs b/cli/main.rs
+index d47f1e3..68aa145 100644
+--- a/cli/main.rs
++++ b/cli/main.rs
+@@ -394,6 +394,12 @@ pub(crate) fn unstable_exit_cb(feature: &str, api_name: &str) {
+ }
+ 
+ pub fn main() {
++  if let Err(error) =
++    deno_runtime::inspector_server::go_edge_inspector_secure_process()
++  {
++    eprintln!("failed to secure Go inspector control descriptor: {error}");
++    std::process::exit(1);
++  }
+   #[cfg(feature = "dhat-heap")]
+   let profiler = dhat::Profiler::new_heap();
+ 
+diff --git a/cli/mainrt.rs b/cli/mainrt.rs
+index 7ad3b37..9fc4554 100644
+--- a/cli/mainrt.rs
++++ b/cli/mainrt.rs
+@@ -81,6 +81,12 @@ fn load_env_vars(env_vars: &IndexMap<String, String>) {
+ }
+ 
+ fn main() {
++  if let Err(error) =
++    deno_runtime::inspector_server::go_edge_inspector_secure_process()
++  {
++    eprintln!("failed to secure Go inspector control descriptor: {error}");
++    std::process::exit(1);
++  }
+   deno_runtime::deno_permissions::mark_standalone();
+   let args: Vec<_> = env::args_os().collect();
+   let standalone = standalone::extract_standalone(Cow::Owned(args));
+diff --git a/cli/standalone/mod.rs b/cli/standalone/mod.rs
+index 22e0b6d..3cf6a1b 100644
+--- a/cli/standalone/mod.rs
++++ b/cli/standalone/mod.rs
+@@ -45,6 +45,9 @@ use deno_runtime::deno_tls::rustls::RootCertStore;
+ use deno_runtime::deno_tls::RootCertStoreProvider;
+ use deno_runtime::deno_web::BlobStore;
+ use deno_runtime::permissions::RuntimePermissionDescriptorParser;
++use deno_runtime::inspector_server::go_edge_inspector_control_install;
++use deno_runtime::inspector_server::go_edge_inspector_control_write;
++use deno_runtime::inspector_server::InspectorServer;
+ use deno_runtime::WorkerExecutionMode;
+ use deno_runtime::WorkerLogLevel;
+ use deno_semver::npm::NpmPackageReqReference;
+@@ -879,13 +882,59 @@ pub async fn run(data: StandaloneData) -> Result<i32, AnyError> {
+     }
+     checker
+   });
++  // Enabled only by the trusted Go host's process configuration. Function
++  // environment values are carried separately through bootstrap stdin.
++  let inspect_addr = std::env::var("GO_EDGE_ENGINE_INSPECT_ADDR").ok();
++  let inspect_mode = std::env::var("GO_EDGE_ENGINE_INSPECT_MODE")
++    .unwrap_or_else(|_| "inspect".to_string());
++  if !matches!(inspect_mode.as_str(), "inspect" | "inspect-brk" | "inspect-wait") {
++    return Err(generic_error("invalid Go host inspector mode"));
++  }
++  let is_inspecting = inspect_addr.is_some();
++  let inspect_control_fd = std::env::var("GO_EDGE_ENGINE_INSPECT_FD").ok();
++  if is_inspecting != inspect_control_fd.is_some() {
++    return Err(generic_error("Go host inspector requires its private control descriptor"));
++  }
++  for name in [
++    "GO_EDGE_ENGINE_INSPECT_ADDR",
++    "GO_EDGE_ENGINE_INSPECT_MODE",
++    "GO_EDGE_ENGINE_INSPECT_MAIN",
++  ] {
++    std::env::remove_var(name);
++  }
++  if let Some(raw) = inspect_control_fd {
++    let fd = raw
++      .parse::<i32>()
++      .map_err(|_| generic_error("invalid Go host inspector control descriptor"))?;
++    std::env::remove_var("GO_EDGE_ENGINE_INSPECT_FD");
++    go_edge_inspector_control_install(fd)?;
++  }
++  let maybe_inspector_server = inspect_addr
++    .map(|address| -> Result<Arc<InspectorServer>, AnyError> {
++      let address = address.parse::<std::net::SocketAddr>()?;
++      let server = Arc::new(InspectorServer::new(address, "go-edge-runtime")?);
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_MAIN {}", main_module),
++        false,
++      )?;
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_PROTOCOL v5 {}", inspect_mode),
++        false,
++      )?;
++      go_edge_inspector_control_write(
++        &format!("GO_EDGE_INSPECTOR_ADDR {}", server.host),
++        inspect_mode == "inspect",
++      )?;
++      Ok(server)
++    })
++    .transpose()?;
+   let worker_factory = CliMainWorkerFactory::new(
+     Arc::new(BlobStore::default()),
+     code_cache,
+     feature_checker,
+     fs,
+     None,
+-    None,
++    maybe_inspector_server,
+     None,
+     Box::new(module_loader_factory),
+     node_resolver,
+@@ -902,10 +951,10 @@ pub async fn run(data: StandaloneData) -> Result<i32, AnyError> {
+       enable_testing_features: false,
+       has_node_modules_dir,
+       hmr: false,
+-      inspect_brk: false,
+-      inspect_wait: false,
++      inspect_brk: is_inspecting && inspect_mode == "inspect-brk",
++      inspect_wait: is_inspecting && inspect_mode == "inspect-wait",
+       strace_ops: None,
+-      is_inspecting: false,
++      is_inspecting,
+       skip_op_registration: true,
+       location: metadata.location,
+       argv0: NpmPackageReqReference::from_specifier(&main_module)
+diff --git a/runtime/go_edge_resources.rs b/runtime/go_edge_resources.rs
+new file mode 100644
+index 0000000..00e952d
+--- /dev/null
++++ b/runtime/go_edge_resources.rs
+@@ -0,0 +1,319 @@
++// Private Linux engine/Go host resource meter. This is not a JavaScript API.
++use deno_core::v8;
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
++use std::sync::{Arc, Mutex};
++use deno_core::{JsRuntime, V8CrossThreadTaskSpawner};
++use std::time::Duration;
++
++const SIZE: usize = 4096;
++const MAGIC: u64 = 0x4745454d00000003;
++#[repr(C)]
++struct Shared {
++  magic: AtomicU64,
++  cpu_ns: AtomicU64,
++  heap: AtomicU64,
++  external: AtomicU64,
++  allocated: AtomicU64,
++  memory_seq: AtomicU64,
++  attached: AtomicU64,
++  memory_at: AtomicU64,
++  polls: AtomicU64,
++  evaluations: AtomicU64,
++  active: AtomicU64,
++  limit: AtomicU64,
++  limit_hit: AtomicU64,
++  low_memory_multiplier: AtomicU64,
++  allocated_at_sample: AtomicU64,
++  completed_cpu: AtomicU64,
++  active_cpu: AtomicU64,
++  epoch: AtomicU64,
++  cpu_sample_seq: AtomicU64,
++  sample_epoch: AtomicU64,
++  pending_background: AtomicU64,
++  background_initialized: AtomicU64,
++  mem_check_exceeded: AtomicU64,
++  captured_total_heap: AtomicU64,
++  captured_executable: AtomicU64,
++  captured_physical: AtomicU64,
++  captured_available: AtomicU64,
++  captured_total_handles: AtomicU64,
++  captured_used_handles: AtomicU64,
++  captured_malloced: AtomicU64,
++  captured_peak_malloced: AtomicU64,
++  captured_heap: AtomicU64,
++  captured_external: AtomicU64,
++  commands: AtomicU64,
++  handler_initialized: AtomicU64,
++  error_length: AtomicU64,
++  error_truncated: AtomicU64,
++  error_bytes: [AtomicU8; 3072],
++}
++
++pub struct Meter {
++  shared: *mut Shared,
++  cpu_seq: AtomicU64,
++  completed: AtomicU64,
++  start: AtomicU64,
++  clock: libc::clockid_t,
++  spawner: Mutex<Option<V8CrossThreadTaskSpawner>>,
++}
++// Only aligned atomic fields cross threads; V8 access stays on its own thread.
++unsafe impl Send for Meter {}
++unsafe impl Sync for Meter {}
++impl Drop for Meter {
++  fn drop(&mut self) { unsafe { libc::munmap(self.shared.cast(), SIZE); } }
++}
++fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
++  let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++  if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 { return None; }
++  Some((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64))
++}
++impl Meter {
++  pub async fn measure<F: std::future::Future>(meter: &Option<Arc<Self>>, future: F) -> F::Output {
++    let mut future = std::pin::pin!(future);
++    std::future::poll_fn(|cx| {
++      let _cpu = Self::enter(meter, false);
++      future.as_mut().poll(cx)
++    }).await
++  }
++  fn data(&self) -> &Shared { unsafe { &*self.shared } }
++  pub fn from_host() -> Option<Arc<Self>> {
++    let value = std::env::var("GO_EDGE_ENGINE_RESOURCE_FD").ok()?;
++    // Do not propagate the private descriptor to subprocesses or web workers.
++    std::env::remove_var("GO_EDGE_ENGINE_RESOURCE_FD");
++    let fd: i32 = value.parse().expect("invalid engine resource descriptor");
++    assert!(fd >= 3, "invalid engine resource descriptor");
++    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
++    assert!(unsafe { libc::fstat(fd, &mut stat) } == 0 && stat.st_size == SIZE as i64,
++      "invalid engine resource mapping");
++    let ptr = unsafe { libc::mmap(std::ptr::null_mut(), SIZE,
++      libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
++    unsafe { libc::close(fd); }
++    assert!(ptr != libc::MAP_FAILED, "cannot map engine resources");
++    let mut clock = 0;
++    assert_eq!(unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) }, 0);
++    let meter = Arc::new(Self { shared: ptr.cast(), cpu_seq: AtomicU64::new(0),
++      completed: AtomicU64::new(0), start: AtomicU64::new(0), clock, spawner: Mutex::new(None) });
++    assert_eq!(meter.data().magic.load(Ordering::Acquire), MAGIC, "engine resource version mismatch");
++    meter.data().attached.store(1, Ordering::Release);
++    let weak = Arc::downgrade(&meter);
++    std::thread::Builder::new().name("edge-cpu-meter".into()).spawn(move || {
++      while let Some(meter) = weak.upgrade() {
++        meter.sample_cpu();
++        let commands = meter.data().commands.swap(0, Ordering::SeqCst);
++        if commands != 0 {
++          if let Some(spawner) = meter.spawner.lock().unwrap().as_ref().cloned() {
++            spawner.spawn(move |scope| {
++              let handler = scope.get_slot::<ControlHandler>().map(|h| h.0.clone());
++              if let Some(handler) = handler {
++                let scope = &mut v8::TryCatch::new(scope);
++                let function = v8::Local::new(scope, handler);
++                let undefined = v8::undefined(scope);
++                let value = v8::Integer::new_from_unsigned(scope, commands as u32);
++                function.call(scope, undefined.into(), &[value.into()]);
++                if scope.has_caught() { scope.reset(); }
++              }
++            });
++          }
++        }
++        drop(meter);
++        std::thread::sleep(Duration::from_millis(5));
++      }
++    }).expect("cannot start engine CPU meter");
++    Some(meter)
++  }
++  fn sample_cpu(&self) {
++    // CLOCK_THREAD_CPUTIME_ID cannot be read by a different process. This
++    // sampler is in the same engine process and can also meter blocked JS.
++    for _ in 0..8 {
++      let seq = self.cpu_seq.load(Ordering::SeqCst);
++      if seq & 1 != 0 { continue; }
++      let completed = self.completed.load(Ordering::SeqCst);
++      let start = self.start.load(Ordering::SeqCst);
++      let active = self.data().active.load(Ordering::SeqCst) != 0;
++      let epoch = self.data().epoch.load(Ordering::SeqCst);
++      let now = if active { clock_ns(self.clock) } else { Some(start) };
++      if self.cpu_seq.load(Ordering::SeqCst) != seq { continue; }
++      if let Some(now) = now {
++        self.data().cpu_ns.fetch_max(completed.saturating_add(now.saturating_sub(start)), Ordering::Release);
++        self.data().cpu_sample_seq.fetch_add(1, Ordering::SeqCst);
++        self.data().active_cpu.store(if active { now.saturating_sub(start) } else { 0 }, Ordering::SeqCst);
++        self.data().sample_epoch.store(epoch, Ordering::SeqCst);
++        self.data().cpu_sample_seq.fetch_add(1, Ordering::SeqCst);
++      }
++      break;
++    }
++  }
++  pub fn enter(meter: &Option<Arc<Self>>, evaluation: bool) -> Option<Guard> {
++    let meter = meter.as_ref()?.clone();
++    meter.cpu_seq.fetch_add(1, Ordering::SeqCst);
++    assert_eq!(meter.data().active.load(Ordering::SeqCst), 0, "nested engine CPU guard");
++    meter.data().epoch.fetch_add(1, Ordering::SeqCst);
++    meter.start.store(clock_ns(meter.clock).expect("cannot read engine thread clock"), Ordering::SeqCst);
++    meter.data().active.store(1, Ordering::SeqCst);
++    meter.cpu_seq.fetch_add(1, Ordering::SeqCst);
++    if evaluation { meter.data().evaluations.fetch_add(1, Ordering::Relaxed); }
++    Some(Guard(meter))
++  }
++  pub fn memory(&self, isolate: &mut v8::Isolate) {
++    let mut stats = v8::HeapStatistics::default();
++    isolate.get_heap_statistics(&mut stats);
++    let data = self.data();
++    data.memory_seq.fetch_add(1, Ordering::SeqCst);
++    data.heap.store(stats.used_heap_size() as u64, Ordering::SeqCst);
++    data.external.store(stats.external_memory() as u64, Ordering::SeqCst);
++    data.allocated_at_sample.store(data.allocated.load(Ordering::SeqCst), Ordering::SeqCst);
++    // Retain the first exceeded capture, while live heap/external samples keep
++    // updating. This mirrors the separate native mem-check and shutdown data.
++    if data.mem_check_exceeded.load(Ordering::SeqCst) == 0 {
++      data.captured_total_heap.store(stats.total_heap_size() as u64, Ordering::SeqCst);
++      data.captured_executable.store(stats.total_heap_size_executable() as u64, Ordering::SeqCst);
++      data.captured_physical.store(stats.total_physical_size() as u64, Ordering::SeqCst);
++      data.captured_available.store(stats.total_available_size() as u64, Ordering::SeqCst);
++      data.captured_total_handles.store(stats.total_global_handles_size() as u64, Ordering::SeqCst);
++      data.captured_used_handles.store(stats.used_global_handles_size() as u64, Ordering::SeqCst);
++      data.captured_malloced.store(stats.malloced_memory() as u64, Ordering::SeqCst);
++      data.captured_peak_malloced.store(stats.peak_malloced_memory() as u64, Ordering::SeqCst);
++      data.captured_heap.store(stats.used_heap_size() as u64, Ordering::SeqCst);
++      data.captured_external.store(stats.external_memory() as u64, Ordering::SeqCst);
++      if stats.used_heap_size().saturating_add(stats.external_memory()) as u64 >= data.limit.load(Ordering::Acquire) {
++        data.mem_check_exceeded.store(1, Ordering::SeqCst);
++      }
++    }
++    data.memory_at.store(clock_ns(libc::CLOCK_MONOTONIC).unwrap_or(0), Ordering::SeqCst);
++    data.memory_seq.fetch_add(1, Ordering::SeqCst);
++    if stats.used_heap_size().saturating_add(stats.external_memory()) as u64 >= data.limit.load(Ordering::Acquire) {
++      data.limit_hit.store(1, Ordering::Release);
++    }
++  }
++  pub fn poll(&self) { self.data().polls.fetch_add(1, Ordering::Relaxed); }
++  pub fn install_background(scope: &mut v8::HandleScope) {
++    let global = scope.get_current_context().global(scope);
++    let name = v8::String::new(scope, "__go_edge_set_background").unwrap();
++    let function = v8::Function::new(scope, set_background).unwrap();
++    assert_eq!(global.define_own_property(scope, name.into(), function.into(), v8::PropertyAttribute::DONT_ENUM), Some(true));
++    let name = v8::String::new(scope, "__go_edge_set_resource_handler").unwrap();
++    let function = v8::Function::new(scope, set_handler).unwrap();
++    assert_eq!(global.define_own_property(scope, name.into(), function.into(), v8::PropertyAttribute::DONT_ENUM), Some(true));
++
++  }
++
++  pub fn keep_alive(&self) -> bool { self.data().handler_initialized.load(Ordering::Acquire) == 1 }
++  pub fn set_spawner(&self, runtime: &mut JsRuntime) {
++    *self.spawner.lock().unwrap() = Some(runtime.op_state().borrow().borrow::<V8CrossThreadTaskSpawner>().clone());
++  }
++  pub fn record_error(&self, error: &dyn std::fmt::Display) {
++    let data = self.data();
++    if data.error_length.load(Ordering::Acquire) != 0 { return; }
++    let text = error.to_string();
++    let mut length = text.len().min(data.error_bytes.len());
++    while !text.is_char_boundary(length) { length -= 1; }
++    for (slot, byte) in data.error_bytes.iter().zip(text.as_bytes().iter()).take(length) { slot.store(*byte, Ordering::Relaxed); }
++    data.error_truncated.store((length < text.len()) as u64, Ordering::Relaxed);
++    data.error_length.store(length as u64, Ordering::Release);
++  }
++  pub fn install(self: &Arc<Self>, isolate: &mut v8::Isolate) {
++    // MainWorker removes callbacks before disposal; the slot also owns a
++    // reference while the isolate is live.
++    isolate.set_slot(self.clone());
++    isolate.add_gc_prologue_callback(gc, Arc::as_ptr(self) as *mut c_void, v8::GCType::ALL);
++    isolate.add_near_heap_limit_callback(near_heap, Arc::as_ptr(self) as *mut c_void);
++    self.memory(isolate);
++  }
++  pub fn uninstall(self: &Arc<Self>, isolate: &mut v8::Isolate) {
++    isolate.remove_gc_prologue_callback(gc, Arc::as_ptr(self) as *mut c_void);
++    isolate.remove_near_heap_limit_callback(near_heap, 0);
++  }
++  pub fn params(self: &Arc<Self>, params: Option<v8::CreateParams>) -> v8::CreateParams {
++    let limit = self.data().limit.load(Ordering::Acquire) as usize;
++    let allocator = Arc::new(Allocator { meter: self.clone() });
++    let vtable: &'static v8::RustAllocatorVtable<Allocator> = &v8::RustAllocatorVtable { allocate, allocate_uninitialized, free, reallocate, drop: drop_allocator };
++    let allocator = unsafe { v8::new_rust_allocator(Arc::into_raw(allocator), vtable) };
++    params.unwrap_or_default().heap_limits(0, limit).array_buffer_allocator(allocator)
++  }
++}
++pub struct Guard(Arc<Meter>);
++impl Drop for Guard {
++  fn drop(&mut self) {
++    let meter = &self.0;
++    meter.cpu_seq.fetch_add(1, Ordering::SeqCst);
++    let now = clock_ns(meter.clock).expect("cannot read engine thread clock");
++    let spent = now.saturating_sub(meter.start.load(Ordering::SeqCst));
++    let completed = meter.completed.fetch_add(spent, Ordering::SeqCst).saturating_add(spent);
++    meter.data().completed_cpu.store(completed, Ordering::SeqCst);
++    meter.data().active.store(0, Ordering::SeqCst);
++    meter.data().cpu_ns.fetch_max(completed, Ordering::Release);
++    meter.cpu_seq.fetch_add(1, Ordering::SeqCst);
++  }
++}
++extern "C" fn gc(isolate: *mut v8::Isolate, _: v8::GCType, _: v8::GCCallbackFlags, data: *mut c_void) {
++  unsafe { (&*(data as *const Meter)).memory(&mut *isolate); }
++}
++extern "C" fn near_heap(data: *mut c_void, current: usize, _: usize) -> usize {
++  unsafe { (&*(data as *const Meter)).data().limit_hit.store(1, Ordering::Release); }
++  // Native grants temporary headroom so its host can terminate the worker.
++  let multiplier = unsafe { (&*(data as *const Meter)).data().low_memory_multiplier.load(Ordering::Acquire) };
++  current.saturating_mul(multiplier as usize)
++}
++struct Allocator { meter: Arc<Meter> }
++impl Allocator {
++  fn reserve(&self, n: usize) -> bool {
++    let data = self.meter.data();
++    data.allocated.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |old|
++      old.checked_add(n as u64).filter(|next| *next <= data.limit.load(Ordering::Acquire))).is_ok()
++  }
++  fn release(&self, n: usize) { self.meter.data().allocated.fetch_sub(n as u64, Ordering::SeqCst); }
++}
++unsafe extern "C" fn allocate(a: &Allocator, n: usize) -> *mut c_void {
++  if !a.reserve(n) { return std::ptr::null_mut(); }
++  let p = libc::calloc(1, n.max(1));
++  if p.is_null() { a.release(n); }
++  p
++}
++unsafe extern "C" fn allocate_uninitialized(a: &Allocator, n: usize) -> *mut c_void {
++  if !a.reserve(n) { return std::ptr::null_mut(); }
++  let p = libc::malloc(n.max(1));
++  if p.is_null() { a.release(n); }
++  p
++}
++unsafe extern "C" fn free(a: &Allocator, p: *mut c_void, n: usize) { libc::free(p); a.release(n); }
++unsafe extern "C" fn reallocate(a: &Allocator, p: *mut c_void, old: usize, new: usize) -> *mut c_void {
++  let growth = new.saturating_sub(old);
++  if !a.reserve(growth) { return std::ptr::null_mut(); }
++  let next = libc::realloc(p, new.max(1));
++  if next.is_null() { a.release(growth); return next; }
++  if new > old { std::ptr::write_bytes((next as *mut u8).add(old), 0, new - old); }
++  else { a.release(old - new); }
++  next
++}
++unsafe extern "C" fn drop_allocator(p: *const Allocator) { drop(Arc::from_raw(p)); }
++
++// The trusted Go bootstrap captures and deletes this function before importing
++// application modules. The closure exposes no mapping or descriptor to JS.
++fn set_background(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
++  let count = args.get(0);
++  if !count.is_uint32() {
++    let message = v8::String::new(scope, "invalid private background count").unwrap();
++    let error = v8::Exception::type_error(scope, message);
++    scope.throw_exception(error);
++    return;
++  }
++  let count = count.uint32_value(scope).unwrap();
++  if let Some(meter) = scope.get_slot::<Arc<Meter>>() {
++    meter.data().pending_background.store(count as u64, Ordering::SeqCst);
++    meter.data().background_initialized.store(1, Ordering::SeqCst);
++  }
++}
++
++struct ControlHandler(v8::Global<v8::Function>);
++fn set_handler(scope: &mut v8::HandleScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
++  if scope.get_slot::<ControlHandler>().is_some() { return; }
++  if let Ok(function) = v8::Local::<v8::Function>::try_from(args.get(0)) {
++    let handler = v8::Global::new(scope, function);
++    scope.set_slot(ControlHandler(handler));
++    if let Some(meter) = scope.get_slot::<Arc<Meter>>() {
++      meter.data().handler_initialized.store(1, Ordering::Release);
++    }
++  }
++}
+diff --git a/runtime/inspector_server.rs b/runtime/inspector_server.rs
+index a789dd3..d04bee4 100644
+--- a/runtime/inspector_server.rs
++++ b/runtime/inspector_server.rs
+@@ -30,15 +30,305 @@ use hyper::body::Bytes;
+ use hyper_util::rt::TokioIo;
+ use std::cell::RefCell;
+ use std::collections::HashMap;
++use std::fs::File;
++use std::io::Write;
+ use std::net::SocketAddr;
++use std::os::fd::AsRawFd;
++use std::os::fd::FromRawFd;
+ use std::pin::pin;
+ use std::process;
+ use std::rc::Rc;
+ use std::thread;
++use std::sync::Mutex;
+ use tokio::net::TcpListener;
+ use tokio::sync::broadcast;
+ use uuid::Uuid;
+ 
++static GO_EDGE_INSPECTOR_CONTROL: Mutex<Option<File>> = Mutex::new(None);
++
++fn control_error(message: &'static str) -> std::io::Error {
++  std::io::Error::new(std::io::ErrorKind::Other, message)
++}
++
++const GO_EDGE_DROP_UID: &str = "GO_EDGE_ENGINE_DROP_UID";
++const GO_EDGE_DROP_GID: &str = "GO_EDGE_ENGINE_DROP_GID";
++
++#[cfg(target_os = "linux")]
++#[repr(C)]
++struct GoEdgeCapabilityHeader {
++  version: u32,
++  pid: i32,
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Clone, Copy)]
++#[repr(C)]
++struct GoEdgeCapabilityData {
++  effective: u32,
++  permitted: u32,
++  inheritable: u32,
++}
++
++#[cfg(target_os = "linux")]
++fn go_edge_no_capabilities() -> Result<(), AnyError> {
++  let mut header = GoEdgeCapabilityHeader {
++    version: 0x20080522,
++    pid: 0,
++  };
++  let mut data = [
++    GoEdgeCapabilityData {
++      effective: 0,
++      permitted: 0,
++      inheritable: 0,
++    };
++    2
++  ];
++  if unsafe {
++    libc::syscall(
++      libc::SYS_capget,
++      &mut header as *mut GoEdgeCapabilityHeader,
++      data.as_mut_ptr(),
++    )
++  } != 0
++  {
++    return Err(std::io::Error::last_os_error().into());
++  }
++  if data.iter().any(|entry| {
++    entry.effective != 0 || entry.permitted != 0 || entry.inheritable != 0
++  }) {
++    return Err(control_error("Go inspector worker retained capabilities").into());
++  }
++  Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn go_edge_disable_dumpability() -> Result<(), AnyError> {
++  if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
++    return Err(std::io::Error::last_os_error().into());
++  }
++  if unsafe { libc::prctl(libc::PR_GET_DUMPABLE) } != 0 {
++    return Err(control_error("Go inspector worker remains dumpable").into());
++  }
++  Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn go_edge_enable_no_new_privs() -> Result<(), AnyError> {
++  if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
++    return Err(std::io::Error::last_os_error().into());
++  }
++  if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } != 1 {
++    return Err(control_error("Go inspector worker lacks no_new_privs").into());
++  }
++  Ok(())
++}
++
++#[cfg(target_os = "linux")]
++fn go_edge_drop_identity(uid: u32, gid: u32) -> Result<(), AnyError> {
++  // These are the fixed owner-policy IDs compiled into the Go host. Refuse a
++  // self-authored process environment that requests a different identity.
++  if uid != 65532 || gid != 65532 || unsafe { libc::geteuid() } != 0 {
++    return Err(control_error("invalid Go inspector worker identity").into());
++  }
++  // set*uid resets dumpability to this sysctl. Requiring zero removes the
++  // scheduling window in which the new same-UID peers could use pidfd_getfd
++  // before the second PR_SET_DUMPABLE call.
++  let dumpable_policy = std::fs::read_to_string("/proc/sys/fs/suid_dumpable")?;
++  if dumpable_policy.trim() != "0" {
++    return Err(control_error("Go inspector requires fs.suid_dumpable=0").into());
++  }
++  // Block setuid bits and file capabilities before giving up root. CapBnd may
++  // remain populated, but no later exec can use it to regain privilege.
++  go_edge_enable_no_new_privs()?;
++  if unsafe { libc::setgroups(0, std::ptr::null()) } != 0
++    || unsafe { libc::setresgid(gid, gid, gid) } != 0
++    || unsafe { libc::setresuid(uid, uid, uid) } != 0
++  {
++    return Err(std::io::Error::last_os_error().into());
++  }
++  // A UID transition may change dumpability. Reset it after the transition and
++  // verify all real/effective/saved IDs so no root identity can be recovered.
++  go_edge_disable_dumpability()?;
++  let (mut real_uid, mut effective_uid, mut saved_uid) = (0, 0, 0);
++  let (mut real_gid, mut effective_gid, mut saved_gid) = (0, 0, 0);
++  if unsafe {
++    libc::getresuid(&mut real_uid, &mut effective_uid, &mut saved_uid)
++  } != 0
++    || unsafe {
++      libc::getresgid(&mut real_gid, &mut effective_gid, &mut saved_gid)
++    } != 0
++    || (real_uid, effective_uid, saved_uid) != (uid, uid, uid)
++    || (real_gid, effective_gid, saved_gid) != (gid, gid, gid)
++  {
++    return Err(control_error("Go inspector worker privilege drop failed").into());
++  }
++  if unsafe { libc::getgroups(0, std::ptr::null_mut()) } != 0 {
++    return Err(control_error("Go inspector worker retained supplementary groups").into());
++  }
++  go_edge_no_capabilities()?;
++  go_edge_enable_no_new_privs()?;
++  Ok(())
++}
++
++/// Secures the inherited control descriptor before worker threads exist. A
++/// loopback-policy worker starts as root so exec cannot reset dumpability after
++/// it joins the shared UID. This entry point first disables dumpability, then
++/// drops every UID/GID and group, disables dumpability again, and verifies the
++/// terminal identity before any private transcript can be emitted.
++pub fn go_edge_inspector_secure_process() -> Result<(), AnyError> {
++  let control = std::env::var_os("GO_EDGE_ENGINE_INSPECT_FD").is_some();
++  let drop_uid = std::env::var_os(GO_EDGE_DROP_UID);
++  let drop_gid = std::env::var_os(GO_EDGE_DROP_GID);
++  std::env::remove_var(GO_EDGE_DROP_UID);
++  std::env::remove_var(GO_EDGE_DROP_GID);
++  if !control {
++    if drop_uid.is_some() || drop_gid.is_some() {
++      return Err(control_error("inspector identity without control descriptor").into());
++    }
++    return Ok(());
++  }
++  #[cfg(not(target_os = "linux"))]
++  return Err(control_error("Go inspector control requires Linux").into());
++  #[cfg(target_os = "linux")]
++  {
++    go_edge_disable_dumpability()?;
++    match (drop_uid, drop_gid) {
++      (None, None) => Ok(()),
++      (Some(uid), Some(gid)) => {
++        let uid = uid
++          .to_str()
++          .and_then(|value| value.parse::<u32>().ok())
++          .ok_or_else(|| control_error("invalid Go inspector worker UID"))?;
++        let gid = gid
++          .to_str()
++          .and_then(|value| value.parse::<u32>().ok())
++          .ok_or_else(|| control_error("invalid Go inspector worker GID"))?;
++        go_edge_drop_identity(uid, gid)
++      }
++      _ => Err(control_error("incomplete Go inspector worker identity").into()),
++    }
++  }
++}
++
++#[cfg(target_os = "linux")]
++fn go_edge_validate_control_socket(fd: i32) -> Result<(), AnyError> {
++  let mut socket_type: libc::c_int = 0;
++  let mut type_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
++  if unsafe {
++    libc::getsockopt(
++      fd,
++      libc::SOL_SOCKET,
++      libc::SO_TYPE,
++      &mut socket_type as *mut libc::c_int as *mut libc::c_void,
++      &mut type_len,
++    )
++  } != 0
++    || !matches!(socket_type, libc::SOCK_SEQPACKET | libc::SOCK_STREAM)
++  {
++    return Err(control_error("Go inspector control is not a Unix stream socket").into());
++  }
++  let mut local: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
++  let mut local_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
++  let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
++  let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
++  if unsafe {
++    libc::getsockname(
++      fd,
++      &mut local as *mut libc::sockaddr_storage as *mut libc::sockaddr,
++      &mut local_len,
++    )
++  } != 0
++    || unsafe {
++      libc::getpeername(
++        fd,
++        &mut peer as *mut libc::sockaddr_storage as *mut libc::sockaddr,
++        &mut peer_len,
++      )
++    } != 0
++    || local.ss_family as libc::c_int != libc::AF_UNIX
++    || peer.ss_family as libc::c_int != libc::AF_UNIX
++  {
++    return Err(control_error("Go inspector control is not a connected Unix socket").into());
++  }
++  Ok(())
++}
++
++/// Takes ownership of the connected Unix socket inherited from the Go host.
++/// This descriptor never enters Deno's resource table and ordinary
++/// /proc/<pid>/fd/N open cannot recreate a socket endpoint.
++pub fn go_edge_inspector_control_install(fd: i32) -> Result<(), AnyError> {
++  if fd < 3 {
++    return Err(control_error("invalid Go inspector control descriptor").into());
++  }
++  #[cfg(not(target_os = "linux"))]
++  return Err(control_error("Go inspector control requires Linux").into());
++  #[cfg(target_os = "linux")]
++  {
++    if unsafe { libc::prctl(libc::PR_GET_DUMPABLE) } != 0 {
++      return Err(control_error("Go inspector worker is dumpable").into());
++    }
++    let mut control = GO_EDGE_INSPECTOR_CONTROL
++      .lock()
++      .map_err(|_| control_error("Go inspector control lock poisoned"))?;
++    if control.is_some() {
++      return Err(control_error("Go inspector control already installed").into());
++    }
++    // SAFETY: ExtraFiles gives this process sole ownership of one socketpair
++    // endpoint. The host retains only the opposite endpoint.
++    let file = unsafe { File::from_raw_fd(fd) };
++    go_edge_validate_control_socket(file.as_raw_fd())?;
++    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
++    if flags < 0
++      || unsafe {
++        libc::fcntl(
++          file.as_raw_fd(),
++          libc::F_SETFD,
++          flags | libc::FD_CLOEXEC,
++        )
++      } < 0
++    {
++      return Err(std::io::Error::last_os_error().into());
++    }
++    *control = Some(file);
++    Ok(())
++  }
++}
++
++/// Returns whether a private control endpoint is still installed. Waiting
++/// workers use this instead of retaining host-only process environment values.
++pub fn go_edge_inspector_control_is_installed() -> bool {
++  GO_EDGE_INSPECTOR_CONTROL
++    .lock()
++    .map(|control| control.is_some())
++    .unwrap_or(false)
++}
++
++/// Writes one bounded protocol record. A terminal record takes and drops the
++/// descriptor even when the write fails, guaranteeing closure before the
++/// application module can execute.
++pub fn go_edge_inspector_control_write(
++  line: &str,
++  terminal: bool,
++) -> Result<(), AnyError> {
++  let mut control = GO_EDGE_INSPECTOR_CONTROL
++    .lock()
++    .map_err(|_| control_error("Go inspector control lock poisoned"))?;
++  if terminal {
++    let mut file = control
++      .take()
++      .ok_or_else(|| control_error("Go inspector control is not installed"))?;
++    writeln!(file, "{line}")?;
++    file.flush()?;
++    return Ok(());
++  }
++  let file = control
++    .as_mut()
++    .ok_or_else(|| control_error("Go inspector control is not installed"))?;
++  writeln!(file, "{line}")?;
++  file.flush()?;
++  Ok(())
++}
++
+ /// Websocket server that is used to proxy connections from
+ /// devtools to the inspector.
+ pub struct InspectorServer {
+@@ -59,6 +349,8 @@ impl InspectorServer {
+       std::net::TcpListener::bind(host).with_context(|| {
+         format!("Failed to start inspector server at \"{}\"", host)
+       })?;
++    // Publish the actual address when the host requests an ephemeral port.
++    let host = tcp_listener.local_addr()?;
+     tcp_listener.set_nonblocking(true)?;
+ 
+     let thread_handle = thread::spawn(move || {
+diff --git a/runtime/lib.rs b/runtime/lib.rs
+index 1f449dc..9b0cd73 100644
+--- a/runtime/lib.rs
++++ b/runtime/lib.rs
+@@ -26,6 +26,7 @@ pub use deno_webidl;
+ pub use deno_websocket;
+ pub use deno_webstorage;
+ 
++mod go_edge_resources;
+ pub mod code_cache;
+ pub mod errors;
+ pub mod fmt_errors;
+diff --git a/runtime/worker.rs b/runtime/worker.rs
+index 46fbd7b..38d1d4f 100644
+--- a/runtime/worker.rs
++++ b/runtime/worker.rs
+@@ -1,3 +1,4 @@
++use crate::go_edge_resources::Meter;
+ // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+@@ -48,6 +49,8 @@ use log::debug;
+ 
+ use crate::code_cache::CodeCache;
+ use crate::code_cache::CodeCacheType;
++use crate::inspector_server::go_edge_inspector_control_is_installed;
++use crate::inspector_server::go_edge_inspector_control_write;
+ use crate::inspector_server::InspectorServer;
+ use crate::ops;
+ use crate::ops::process::NpmProcessStateProviderRc;
+@@ -117,6 +120,7 @@ impl ExitCode {
+ /// are descendants of this worker.
+ pub struct MainWorker {
+   pub js_runtime: JsRuntime,
++  resource_meter: Option<Arc<Meter>>,
+   should_break_on_first_statement: bool,
+   should_wait_for_inspector_session: bool,
+   exit_code: ExitCode,
+@@ -128,6 +132,14 @@ pub struct MainWorker {
+   dispatch_process_exit_event_fn_global: v8::Global<v8::Function>,
+ }
+ 
++impl Drop for MainWorker {
++  fn drop(&mut self) {
++    if let Some(meter) = &self.resource_meter {
++      meter.uninstall(self.js_runtime.v8_isolate());
++    }
++  }
++}
++
+ pub struct WorkerServiceOptions {
+   pub blob_store: Arc<BlobStore>,
+   pub broadcast_channel: InMemoryBroadcastChannel,
+@@ -483,6 +495,10 @@ impl MainWorker {
+       }
+     });
+ 
++    let resource_meter = Meter::from_host();
++    if let Some(meter) = &resource_meter {
++      options.create_params = Some(meter.params(options.create_params.take()));
++    }
+     let mut js_runtime = JsRuntime::new(RuntimeOptions {
+       module_loader: Some(services.module_loader.clone()),
+       startup_snapshot: options.startup_snapshot,
+@@ -662,8 +678,10 @@ impl MainWorker {
+       )
+     };
+ 
++    if let Some(meter) = &resource_meter { meter.set_spawner(&mut js_runtime); meter.install(js_runtime.v8_isolate()); }
+     let worker = Self {
+       js_runtime,
++      resource_meter,
+       should_break_on_first_statement: options.should_break_on_first_statement,
+       should_wait_for_inspector_session: options
+         .should_wait_for_inspector_session,
+@@ -679,6 +697,7 @@ impl MainWorker {
+   }
+ 
+   pub fn bootstrap(&mut self, options: BootstrapOptions) {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     // Setup bootstrap options for ops.
+     {
+       let op_state = self.js_runtime.op_state();
+@@ -700,6 +719,7 @@ impl MainWorker {
+       let error = JsError::from_v8_exception(scope, exception);
+       panic!("Bootstrap exception: {error}");
+     }
++    if self.resource_meter.is_some() { Meter::install_background(scope); }
+   }
+ 
+   /// See [JsRuntime::execute_script](deno_core::JsRuntime::execute_script)
+@@ -708,6 +728,7 @@ impl MainWorker {
+     script_name: &'static str,
+     source_code: ModuleCodeString,
+   ) -> Result<v8::Global<v8::Value>, AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     self.js_runtime.execute_script(script_name, source_code)
+   }
+ 
+@@ -716,7 +737,7 @@ impl MainWorker {
+     &mut self,
+     module_specifier: &ModuleSpecifier,
+   ) -> Result<ModuleId, AnyError> {
+-    self.js_runtime.load_main_es_module(module_specifier).await
++    Meter::measure(&self.resource_meter, self.js_runtime.load_main_es_module(module_specifier)).await
+   }
+ 
+   /// Loads and instantiates specified JavaScript module as "side" module.
+@@ -724,7 +745,7 @@ impl MainWorker {
+     &mut self,
+     module_specifier: &ModuleSpecifier,
+   ) -> Result<ModuleId, AnyError> {
+-    self.js_runtime.load_side_es_module(module_specifier).await
++    Meter::measure(&self.resource_meter, self.js_runtime.load_side_es_module(module_specifier)).await
+   }
+ 
+   /// Executes specified JavaScript module.
+@@ -733,7 +754,10 @@ impl MainWorker {
+     id: ModuleId,
+   ) -> Result<(), AnyError> {
+     self.wait_for_inspector_session();
+-    let mut receiver = self.js_runtime.mod_evaluate(id);
++    let mut receiver = {
++      let _cpu = Meter::enter(&self.resource_meter, true);
++      self.js_runtime.mod_evaluate(id)
++    };
+     tokio::select! {
+       // Not using biased mode leads to non-determinism for relatively simple
+       // programs.
+@@ -759,9 +783,7 @@ impl MainWorker {
+   ) -> Result<(), AnyError> {
+     match tokio::time::timeout(
+       duration,
+-      self
+-        .js_runtime
+-        .run_event_loop(PollEventLoopOptions::default()),
++      self.run_event_loop(false),
+     )
+     .await
+     {
+@@ -797,9 +819,27 @@ impl MainWorker {
+         .js_runtime
+         .inspector()
+         .borrow_mut()
+-        .wait_for_session_and_break_on_next_statement();
++        .wait_for_session_and_break_on_next_statement_with_ready(|| {
++          if go_edge_inspector_control_is_installed() {
++            let _ = go_edge_inspector_control_write(
++              "GO_EDGE_INSPECTOR_WAIT_READY inspect-brk",
++              true,
++            );
++          }
++        });
+     } else if self.should_wait_for_inspector_session {
+-      self.js_runtime.inspector().borrow_mut().wait_for_session();
++      self
++        .js_runtime
++        .inspector()
++        .borrow_mut()
++        .wait_for_session_with_ready(|| {
++          if go_edge_inspector_control_is_installed() {
++            let _ = go_edge_inspector_control_write(
++              "GO_EDGE_INSPECTOR_WAIT_READY inspect-wait",
++              true,
++            );
++          }
++        });
+     }
+   }
+ 
+@@ -818,13 +858,25 @@ impl MainWorker {
+     &mut self,
+     wait_for_inspector: bool,
+   ) -> Result<(), AnyError> {
+-    self
+-      .js_runtime
+-      .run_event_loop(deno_core::PollEventLoopOptions {
+-        wait_for_inspector,
+-        ..Default::default()
+-      })
+-      .await
++    std::future::poll_fn(|cx| {
++      let cpu = Meter::enter(&self.resource_meter, false);
++      let result = self.js_runtime.poll_event_loop(cx, PollEventLoopOptions {
++        wait_for_inspector, ..Default::default()
++      });
++      drop(cpu);
++      if let Some(meter) = &self.resource_meter {
++        meter.poll();
++        meter.memory(self.js_runtime.v8_isolate());
++        if let std::task::Poll::Ready(Err(error)) = &result { meter.record_error(error); }
++        // Keep a completed user module available for host cleanup. The native
++        // task spawner wakes this poll on a command without adding a JS op that
++        // could mask stalled module evaluation. Errors still exit immediately.
++        if matches!(&result, std::task::Poll::Ready(Ok(()))) && meter.keep_alive() {
++          return std::task::Poll::Pending;
++        }
++      }
++      result
++    }).await
+   }
+ 
+   /// Return exit code set by the executed code (either in main worker
+@@ -837,6 +889,7 @@ impl MainWorker {
+   ///
+   /// Does not poll event loop, and thus not await any of the "load" event handlers.
+   pub fn dispatch_load_event(&mut self) -> Result<(), AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     let scope = &mut self.js_runtime.handle_scope();
+     let tc_scope = &mut v8::TryCatch::new(scope);
+     let dispatch_load_event_fn =
+@@ -854,6 +907,7 @@ impl MainWorker {
+   ///
+   /// Does not poll event loop, and thus not await any of the "unload" event handlers.
+   pub fn dispatch_unload_event(&mut self) -> Result<(), AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     let scope = &mut self.js_runtime.handle_scope();
+     let tc_scope = &mut v8::TryCatch::new(scope);
+     let dispatch_unload_event_fn =
+@@ -869,6 +923,7 @@ impl MainWorker {
+ 
+   /// Dispatches process.emit("exit") event for node compat.
+   pub fn dispatch_process_exit_event(&mut self) -> Result<(), AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     let scope = &mut self.js_runtime.handle_scope();
+     let tc_scope = &mut v8::TryCatch::new(scope);
+     let dispatch_process_exit_event_fn =
+@@ -886,6 +941,7 @@ impl MainWorker {
+   /// indicating if the event was prevented and thus event loop should continue
+   /// running.
+   pub fn dispatch_beforeunload_event(&mut self) -> Result<bool, AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     let scope = &mut self.js_runtime.handle_scope();
+     let tc_scope = &mut v8::TryCatch::new(scope);
+     let dispatch_beforeunload_event_fn =
+@@ -905,6 +961,7 @@ impl MainWorker {
+   pub fn dispatch_process_beforeexit_event(
+     &mut self,
+   ) -> Result<bool, AnyError> {
++    let _cpu = Meter::enter(&self.resource_meter, false);
+     let scope = &mut self.js_runtime.handle_scope();
+     let tc_scope = &mut v8::TryCatch::new(scope);
+     let dispatch_process_beforeexit_event_fn = v8::Local::new(

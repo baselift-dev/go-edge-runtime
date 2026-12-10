@@ -1,0 +1,83 @@
+diff --git a/ext/node/global.rs b/ext/node/global.rs
+--- a/ext/node/global.rs
++++ b/ext/node/global.rs
+@@ -249,6 +249,9 @@
+ }
+ 
+ fn current_mode(scope: &mut v8::HandleScope) -> Mode {
++  if scope.get_slot::<crate::NodeModeScripts>().is_none() {
++    return Mode::Deno;
++  }
+   let Some(host_defined_options) = scope.get_current_host_defined_options()
+   else {
+     return Mode::Deno;
+diff --git a/ext/node/lib.rs b/ext/node/lib.rs
+--- a/ext/node/lib.rs
++++ b/ext/node/lib.rs
+@@ -394,6 +394,7 @@
+     ops::require::op_require_is_deno_dir_package,
+     ops::require::op_require_resolve_deno_dir,
+     ops::require::op_require_is_maybe_cjs,
++    ops::require::op_require_node_mode_script,
+     ops::require::op_require_is_request_relative,
+     ops::require::op_require_resolve_lookup_paths,
+     ops::require::op_require_try_self_parent_path<P>,
+@@ -894,9 +895,23 @@
+   }
+ }
+ 
++/// Present on an isolate once it may hold a script whose host-defined options
++/// select Node globals: every such script gets its options from
++/// create_host_defined_options or, for CommonJS wrappers, from evalContext
++/// after op_require_node_mode_script. Until then the global interceptor knows
++/// every caller is in Deno mode without walking the stack for its script.
++pub(crate) struct NodeModeScripts;
++
++pub(crate) fn mark_node_mode_scripts(isolate: &mut v8::Isolate) {
++  if isolate.get_slot::<NodeModeScripts>().is_none() {
++    isolate.set_slot(NodeModeScripts);
++  }
++}
++
+ pub fn create_host_defined_options<'s>(
+   scope: &mut v8::HandleScope<'s>,
+ ) -> v8::Local<'s, v8::Data> {
++  mark_node_mode_scripts(scope);
+   let host_defined_options = v8::PrimitiveArray::new(scope, 1);
+   let value = v8::Boolean::new(scope, true);
+   host_defined_options.set(scope, 0, value.into());
+diff --git a/ext/node/ops/require.rs b/ext/node/ops/require.rs
+--- a/ext/node/ops/require.rs
++++ b/ext/node/ops/require.rs
+@@ -645,6 +645,12 @@
+   }
+ }
+ 
++/// Called before evalContext compiles a CommonJS wrapper in Node mode.
++#[op2(fast)]
++pub fn op_require_node_mode_script(scope: &mut v8::HandleScope) {
++  crate::mark_node_mode_scripts(scope);
++}
++
+ #[op2(fast, reentrant)]
+ pub fn op_require_break_on_next_statement(state: Rc<RefCell<OpState>>) {
+   let inspector_rc = {
+diff --git a/ext/node/polyfills/01_require.js b/ext/node/polyfills/01_require.js
+--- a/ext/node/polyfills/01_require.js
++++ b/ext/node/polyfills/01_require.js
+@@ -12,6 +12,7 @@
+   op_require_init_paths,
+   op_require_is_deno_dir_package,
+   op_require_is_maybe_cjs,
++  op_require_node_mode_script,
+   op_require_is_request_relative,
+   op_require_node_module_paths,
+   op_require_package_imports_resolve,
+@@ -980,6 +981,7 @@
+   format,
+ ) {
+   const wrapper = Module.wrap(content);
++  if (format !== "module") op_require_node_mode_script();
+   const [f, err] = core.evalContext(
+     wrapper,
+     url.pathToFileURL(filename).toString(),

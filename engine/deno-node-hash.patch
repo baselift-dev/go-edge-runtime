@@ -1,0 +1,87 @@
+diff --git a/ext/node/ops/crypto/digest.rs b/ext/node/ops/crypto/digest.rs
+--- a/ext/node/ops/crypto/digest.rs
++++ b/ext/node/ops/crypto/digest.rs
+@@ -175,6 +175,10 @@
+ 
+ pub enum Hash {
+   FixedSize(Box<dyn DynDigest>),
++  // ring's SHA-1/SHA-2 use assembly; the RustCrypto crates fall back to a
++  // portable implementation without CPU SHA extensions, about half as fast
++  // for SHA-256. Web Crypto digests already use ring.
++  Ring(ring::digest::Context),
+ 
+   Shake128(Box<sha3::Shake128>, /* output_length: */ Option<usize>),
+   Shake256(Box<sha3::Shake256>, /* output_length: */ Option<usize>),
+@@ -182,6 +186,25 @@
+ 
+ use Hash::*;
+ 
++/// The ring algorithm for the names match_fixed_digest gives SHA-1, SHA-256,
++/// SHA-384 or SHA-512.
++fn ring_algorithm(name: &str) -> Option<&'static ring::digest::Algorithm> {
++  match name {
++    "rsa-sha1" | "rsa-sha1-2" | "sha1" | "sha1-2" | "sha1withrsaencryption"
++    | "ssl3-sha1" => Some(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY),
++    "rsa-sha256" | "sha256" | "sha256withrsaencryption" => {
++      Some(&ring::digest::SHA256)
++    }
++    "rsa-sha384" | "sha384" | "sha384withrsaencryption" => {
++      Some(&ring::digest::SHA384)
++    }
++    "rsa-sha512" | "sha512" | "sha512withrsaencryption" => {
++      Some(&ring::digest::SHA512)
++    }
++    _ => None,
++  }
++}
++
+ #[derive(Debug, thiserror::Error)]
+ pub enum HashError {
+   #[error("Output length mismatch for non-extendable algorithm")]
+@@ -201,6 +224,15 @@
+       _ => {}
+     }
+ 
++    if let Some(algorithm) = ring_algorithm(algorithm_name) {
++      if let Some(length) = output_length {
++        if length != algorithm.output_len() {
++          return Err(HashError::OutputLengthMismatch);
++        }
++      }
++      return Ok(Ring(ring::digest::Context::new(algorithm)));
++    }
++
+     let algorithm = match_fixed_digest!(
+       algorithm_name,
+       fn <D>() {
+@@ -223,6 +255,7 @@
+   pub fn update(&mut self, data: &[u8]) {
+     match self {
+       FixedSize(context) => DynDigest::update(&mut **context, data),
++      Ring(context) => context.update(data),
+       Shake128(context, _) => Update::update(&mut **context, data),
+       Shake256(context, _) => Update::update(&mut **context, data),
+     };
+@@ -231,6 +264,7 @@
+   pub fn digest_and_drop(self) -> Box<[u8]> {
+     match self {
+       FixedSize(context) => context.finalize(),
++      Ring(context) => context.finish().as_ref().into(),
+ 
+       // The default output lengths align with Node.js
+       Shake128(context, output_length) => {
+@@ -255,6 +289,14 @@
+         }
+         FixedSize(context.box_clone())
+       }
++      Ring(context) => {
++        if let Some(length) = output_length {
++          if length != context.algorithm().output_len() {
++            return Err(HashError::OutputLengthMismatch);
++          }
++        }
++        Ring(context.clone())
++      }
+ 
+       Shake128(context, _) => Shake128(context.clone(), output_length),
+       Shake256(context, _) => Shake256(context.clone(), output_length),

@@ -1,0 +1,4 @@
+FROM scratch
+COPY deno /deno-compile-cache/deno
+COPY dl /deno-compile-cache/dl
+COPY LICENSE /usr/share/licenses/go-edge-deno/LICENSE

@@ -1,0 +1,495 @@
+diff --git a/ext/fetch/23_request.js b/ext/fetch/23_request.js
+--- a/ext/fetch/23_request.js
++++ b/ext/fetch/23_request.js
+@@ -61,6 +61,7 @@
+ const _body = Symbol("body");
+ const _url = Symbol("url");
+ const _method = Symbol("method");
++const _goEdgeRewrite = Symbol("go edge rewrite");
+ const _brand = webidl.brand;
+ 
+ /**
+@@ -616,6 +617,21 @@
+   }
+ }
+ 
++// The Go edge host forwards each public request to the main worker over a
++// private socket, adding its transport headers and the public URL. Its trusted
++// bootstrap reads the served header list, then replaces the URL and header
++// list in the served inner request before the handler sees the request, so
++// clone() and new Request(request) observe the same values as request.headers.
++function goEdgeRequestHeaderList(request) {
++  return request[_request].headerList;
++}
++
++function goEdgeRewriteRequest(request, url, headerList) {
++  request[_request][_goEdgeRewrite](url, headerList);
++  request[_url] = undefined;
++  request[_headersCache] = undefined;
++}
++
+ function getCachedAbortSignal(request) {
+   return request[_signalCache];
+ }
+@@ -626,6 +642,9 @@
+ export {
+   abortRequest,
+   fromInnerRequest,
++  goEdgeRequestHeaderList,
++  goEdgeRewriteRequest,
++  _goEdgeRewrite,
+   newInnerRequest,
+   processUrlList,
+   Request,
+diff --git a/ext/fetch/23_response.js b/ext/fetch/23_response.js
+--- a/ext/fetch/23_response.js
++++ b/ext/fetch/23_response.js
+@@ -504,6 +504,24 @@
+   return response[_response];
+ }
+ 
++// A user worker's response as the Go edge host relays it: the host has already
++// parsed and validated its status and header fields, so they are not converted
++// again. body is null, a Uint8Array or a ReadableStream.
++function goEdgeResponse(status, headerList, body) {
++  if (status < 200 || status > 599) {
++    throw new RangeError(`The status provided (${status}) is outside the range [200, 599]`);
++  }
++  const inner = newInnerResponse(status);
++  inner.headerList = headerList;
++  if (body !== null) {
++    if (nullBodyStatus(status)) {
++      throw new TypeError("Response with null body status cannot have body");
++    }
++    inner.body = extractBody(body).body;
++  }
++  return fromInnerResponse(inner, "response");
++}
++
+ /**
+  * @param {InnerResponse} inner
+  * @param {"request" | "immutable" | "request-no-cors" | "response" | "none"} guard
+@@ -519,6 +537,7 @@
+ export {
+   abortedNetworkError,
+   fromInnerResponse,
++  goEdgeResponse,
+   networkError,
+   newInnerResponse,
+   nullBodyStatus,
+diff --git a/ext/http/00_serve.ts b/ext/http/00_serve.ts
+--- a/ext/http/00_serve.ts
++++ b/ext/http/00_serve.ts
+@@ -57,6 +57,7 @@
+   toInnerResponse,
+ } from "ext:deno_fetch/23_response.js";
+ import {
++  _goEdgeRewrite,
+   abortRequest,
+   fromInnerRequest,
+   toInnerRequest,
+@@ -160,6 +161,7 @@
+   #upgraded;
+   #urlValue;
+   #completed;
++  #headerListValue;
+   request;
+ 
+   constructor(external, context) {
+@@ -374,11 +376,23 @@
+     return this.#body;
+   }
+ 
++  [_goEdgeRewrite](url, headerList) {
++    this.#urlValue = url;
++    this.#headerListValue = headerList;
++  }
++
+   get headerList() {
+     if (this.#external === null) {
+       throw new TypeError("Request closed");
+     }
+     const headers = [];
++    if (this.#headerListValue !== undefined) {
++      const list = this.#headerListValue;
++      for (let i = 0; i < list.length; ++i) {
++        ArrayPrototypePush(headers, [list[i][0], list[i][1]]);
++      }
++      return headers;
++    }
+     const reqHeaders = op_http_get_request_headers(this.#external);
+     for (let i = 0; i < reqHeaders.length; i += 2) {
+       ArrayPrototypePush(headers, [reqHeaders[i], reqHeaders[i + 1]]);
+diff --git a/runtime/js/99_main.js b/runtime/js/99_main.js
+--- a/runtime/js/99_main.js
++++ b/runtime/js/99_main.js
+@@ -7,6 +7,11 @@
+ import { core, internals, primordials } from "ext:core/mod.js";
+ const ops = core.ops;
+ import {
++  op_go_edge_frame_connect,
++  op_go_edge_frame_connect_unix,
++  op_go_edge_frame_start,
++  op_go_edge_frame_read,
++  op_go_edge_frame_read_all,
+   op_bootstrap_args,
+   op_bootstrap_is_stderr_tty,
+   op_bootstrap_is_stdout_tty,
+@@ -51,7 +56,37 @@
+ const {
+   isNativeError,
+ } = core;
++
++// The Go edge host consumes this capability from its trusted bootstrap and
++// deletes it before application code runs. Ordinary Deno modules cannot import
++// ext:core/ops directly, so the capability is installed by this extension.
++ObjectDefineProperty(globalThis, "__go_edge_frame_ops", {
++  configurable: true,
++  enumerable: false,
++  value: {
++    connect: op_go_edge_frame_connect,
++    connectUnix: op_go_edge_frame_connect_unix,
++    start: op_go_edge_frame_start,
++    read: op_go_edge_frame_read,
++    readAll: op_go_edge_frame_read_all,
++    close: core.close,
++  },
++});
++ObjectDefineProperty(globalThis, "__go_edge_serve_ops", {
++  configurable: true,
++  enumerable: false,
++  value: {
++    headerList: goEdgeRequestHeaderList,
++    rewrite: goEdgeRewriteRequest,
++    response: goEdgeResponse,
++  },
++});
+ import { registerDeclarativeServer } from "ext:deno_http/00_serve.ts";
++import {
++  goEdgeRequestHeaderList,
++  goEdgeRewriteRequest,
++} from "ext:deno_fetch/23_request.js";
++import { goEdgeResponse } from "ext:deno_fetch/23_response.js";
+ import * as event from "ext:deno_web/02_event.js";
+ import * as location from "ext:deno_web/12_location.js";
+ import * as version from "ext:runtime/01_version.ts";
+diff --git a/runtime/ops/go_edge_frame.rs b/runtime/ops/go_edge_frame.rs
+new file mode 100644
+--- /dev/null
++++ b/runtime/ops/go_edge_frame.rs
+@@ -0,0 +1,271 @@
++use deno_core::op2;
++use deno_core::AsyncRefCell;
++use deno_core::CancelHandle;
++use deno_core::CancelTryFuture;
++use deno_core::JsBuffer;
++use deno_core::OpState;
++use deno_core::RcRef;
++use deno_core::Resource;
++use deno_core::ResourceId;
++use deno_core::ToJsBuffer;
++use std::borrow::Cow;
++use std::cell::RefCell;
++use std::rc::Rc;
++use tokio::io::AsyncRead;
++use tokio::io::AsyncReadExt;
++use tokio::io::AsyncWrite;
++use tokio::io::AsyncWriteExt;
++use tokio::io::BufReader;
++use tokio::net::TcpStream;
++use tokio::net::UnixStream;
++
++const FRAME_MAGIC: &[u8; 4] = b"GEF1";
++const FRAME_VERSION: u8 = 2;
++const FRAME_HANDSHAKE: u8 = 0;
++const FRAME_RESPONSE: u8 = 1;
++const FRAME_BODY: u8 = 2;
++const FRAME_END: u8 = 3;
++const MAX_FRAME: usize = 1 << 20;
++const MAX_BUFFERED_RESPONSE: usize = 256 << 10;
++// The host writes a small response's metadata, body and end frames together;
++// one buffered read takes all of them instead of two reads per frame.
++const READ_BUFFER: usize = 16 << 10;
++
++// The host listens on a private Unix socket when its state directory allows
++// one, otherwise on loopback TCP.
++trait FrameIo: AsyncRead + AsyncWrite + Unpin {}
++impl<T: AsyncRead + AsyncWrite + Unpin> FrameIo for T {}
++
++type FrameStream = BufReader<Box<dyn FrameIo>>;
++
++#[derive(Debug, thiserror::Error)]
++pub enum GoEdgeFrameError {
++  #[error("I/O error: {0}")]
++  Io(#[from] std::io::Error),
++  #[error("invalid framed protocol: {0}")]
++  Protocol(&'static str),
++  #[error("operation cancelled")]
++  Canceled(#[from] deno_core::Canceled),
++  #[error("framed resource is closed")]
++  Closed,
++}
++
++struct GoEdgeFrameResource {
++  stream: AsyncRefCell<FrameStream>,
++  cancel: CancelHandle,
++}
++
++impl Resource for GoEdgeFrameResource {
++  fn name(&self) -> Cow<str> {
++    "goEdgeFrame".into()
++  }
++
++  fn close(self: Rc<Self>) {
++    self.cancel.cancel();
++  }
++}
++
++deno_core::extension!(
++  deno_go_edge_frame,
++  ops = [
++    op_go_edge_frame_connect,
++    op_go_edge_frame_connect_unix,
++    op_go_edge_frame_start,
++    op_go_edge_frame_read,
++    op_go_edge_frame_read_all,
++  ],
++);
++
++async fn read_frame(
++  stream: &mut FrameStream,
++  cancel: RcRef<CancelHandle>,
++) -> Result<Vec<u8>, GoEdgeFrameError> {
++  let mut header = [0u8; 5];
++  stream
++    .read_exact(&mut header)
++    .try_or_cancel(cancel.clone())
++    .await?;
++  let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
++  if length > MAX_FRAME {
++    return Err(GoEdgeFrameError::Protocol("frame is too large"));
++  }
++  let mut frame = Vec::with_capacity(5 + length);
++  frame.extend_from_slice(&header);
++  frame.resize(5 + length, 0);
++  stream
++    .read_exact(&mut frame[5..])
++    .try_or_cancel(cancel)
++    .await?;
++  Ok(frame)
++}
++
++async fn read_frame_plain(stream: &mut FrameStream) -> Result<Vec<u8>, GoEdgeFrameError> {
++  let mut header = [0u8; 5];
++  stream.read_exact(&mut header).await?;
++  let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
++  if length > MAX_FRAME {
++    return Err(GoEdgeFrameError::Protocol("frame is too large"));
++  }
++  let mut frame = Vec::with_capacity(5 + length);
++  frame.extend_from_slice(&header);
++  frame.resize(5 + length, 0);
++  stream.read_exact(&mut frame[5..]).await?;
++  Ok(frame)
++}
++
++#[op2(async, stack_trace)]
++#[smi]
++pub async fn op_go_edge_frame_connect(
++  state: Rc<RefCell<OpState>>,
++  #[string] host: String,
++  #[smi] port: u16,
++  #[string] token: String,
++) -> Result<ResourceId, GoEdgeFrameError> {
++  let stream = TcpStream::connect((host.as_str(), port)).await?;
++  stream.set_nodelay(true)?;
++  open_frame_stream(state, Box::new(stream), token).await
++}
++
++#[op2(async, stack_trace)]
++#[smi]
++pub async fn op_go_edge_frame_connect_unix(
++  state: Rc<RefCell<OpState>>,
++  #[string] path: String,
++  #[string] token: String,
++) -> Result<ResourceId, GoEdgeFrameError> {
++  let stream = UnixStream::connect(path).await?;
++  open_frame_stream(state, Box::new(stream), token).await
++}
++
++async fn open_frame_stream(
++  state: Rc<RefCell<OpState>>,
++  stream: Box<dyn FrameIo>,
++  token: String,
++) -> Result<ResourceId, GoEdgeFrameError> {
++  let mut stream = BufReader::with_capacity(READ_BUFFER, stream);
++  if token.len() > u16::MAX as usize {
++    return Err(GoEdgeFrameError::Protocol("token is too large"));
++  }
++  let mut hello = Vec::with_capacity(7 + token.len());
++  hello.extend_from_slice(FRAME_MAGIC);
++  hello.push(FRAME_VERSION);
++  hello.extend_from_slice(&(token.len() as u16).to_be_bytes());
++  hello.extend_from_slice(token.as_bytes());
++  stream.write_all(&hello).await?;
++
++  let frame = read_frame_plain(&mut stream).await?;
++  if frame.first().copied() != Some(FRAME_HANDSHAKE) || &frame[5..] != b"ok" {
++    return Err(GoEdgeFrameError::Protocol("handshake rejected"));
++  }
++
++  let resource = GoEdgeFrameResource {
++    stream: AsyncRefCell::new(stream),
++    cancel: Default::default(),
++  };
++  let rid = state.borrow_mut().resource_table.add(resource);
++  Ok(rid)
++}
++
++#[op2(async, stack_trace)]
++#[serde]
++pub async fn op_go_edge_frame_start(
++  state: Rc<RefCell<OpState>>,
++  #[smi] rid: ResourceId,
++  #[buffer] request: JsBuffer,
++) -> Result<ToJsBuffer, GoEdgeFrameError> {
++  if request.len() > MAX_FRAME {
++    return Err(GoEdgeFrameError::Protocol("request is too large"));
++  }
++  let resource = state
++    .borrow()
++    .resource_table
++    .get::<GoEdgeFrameResource>(rid)
++    .map_err(|_| GoEdgeFrameError::Closed)?;
++  let cancel = RcRef::map(&resource, |resource| &resource.cancel);
++  let mut stream = RcRef::map(&resource, |resource| &resource.stream)
++    .borrow_mut()
++    .await;
++  // One write: with TCP_NODELAY the length and the frame would otherwise
++  // leave as two segments and wake the host twice.
++  let mut envelope = Vec::with_capacity(4 + request.len());
++  envelope.extend_from_slice(&(request.len() as u32).to_be_bytes());
++  envelope.extend_from_slice(&request);
++  stream
++    .write_all(&envelope)
++    .try_or_cancel(cancel.clone())
++    .await?;
++  Ok(read_frame(&mut stream, cancel).await?.into())
++}
++
++#[op2(async, stack_trace)]
++#[serde]
++pub async fn op_go_edge_frame_read(
++  state: Rc<RefCell<OpState>>,
++  #[smi] rid: ResourceId,
++) -> Result<ToJsBuffer, GoEdgeFrameError> {
++  let resource = state
++    .borrow()
++    .resource_table
++    .get::<GoEdgeFrameResource>(rid)
++    .map_err(|_| GoEdgeFrameError::Closed)?;
++  let cancel = RcRef::map(&resource, |resource| &resource.cancel);
++  let mut stream = RcRef::map(&resource, |resource| &resource.stream)
++    .borrow_mut()
++    .await;
++  Ok(read_frame(&mut stream, cancel).await?.into())
++}
++
++async fn read_all_body(
++  stream: &mut FrameStream,
++  cancel: RcRef<CancelHandle>,
++) -> Result<Vec<u8>, GoEdgeFrameError> {
++  let mut body = Vec::with_capacity(8192);
++  loop {
++    let mut header = [0u8; 5];
++    stream
++      .read_exact(&mut header)
++      .try_or_cancel(cancel.clone())
++      .await?;
++    let kind = header[0];
++    let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
++    if length > MAX_FRAME {
++      return Err(GoEdgeFrameError::Protocol("frame is too large"));
++    }
++    match kind {
++      FRAME_BODY => {
++        if body.len().saturating_add(length) > MAX_BUFFERED_RESPONSE {
++          return Err(GoEdgeFrameError::Protocol("buffered response is too large"));
++        }
++        let start = body.len();
++        body.resize(start + length, 0);
++        stream
++          .read_exact(&mut body[start..])
++          .try_or_cancel(cancel.clone())
++          .await?;
++      }
++      FRAME_END if length == 0 => return Ok(body),
++      FRAME_RESPONSE => {
++        return Err(GoEdgeFrameError::Protocol("response metadata repeated"));
++      }
++      _ => return Err(GoEdgeFrameError::Protocol("invalid buffered response frame")),
++    }
++  }
++}
++
++#[op2(async, stack_trace)]
++#[serde]
++pub async fn op_go_edge_frame_read_all(
++  state: Rc<RefCell<OpState>>,
++  #[smi] rid: ResourceId,
++) -> Result<ToJsBuffer, GoEdgeFrameError> {
++  let resource = state
++    .borrow()
++    .resource_table
++    .get::<GoEdgeFrameResource>(rid)
++    .map_err(|_| GoEdgeFrameError::Closed)?;
++  let cancel = RcRef::map(&resource, |resource| &resource.cancel);
++  let mut stream = RcRef::map(&resource, |resource| &resource.stream)
++    .borrow_mut()
++    .await;
++  Ok(read_all_body(&mut stream, cancel).await?.into())
++}
+diff --git a/runtime/ops/mod.rs b/runtime/ops/mod.rs
+--- a/runtime/ops/mod.rs
++++ b/runtime/ops/mod.rs
+@@ -2,6 +2,7 @@
+ 
+ pub mod bootstrap;
+ pub mod fs_events;
++pub mod go_edge_frame;
+ pub mod http;
+ pub mod os;
+ pub mod permissions;
+diff --git a/runtime/snapshot.rs b/runtime/snapshot.rs
+--- a/runtime/snapshot.rs
++++ b/runtime/snapshot.rs
+@@ -314,6 +314,7 @@
+       None,
+     ),
+     ops::fs_events::deno_fs_events::init_ops(),
++    ops::go_edge_frame::deno_go_edge_frame::init_ops(),
+     ops::os::deno_os::init_ops(Default::default()),
+     ops::permissions::deno_permissions::init_ops(),
+     ops::process::deno_process::init_ops(None),
+diff --git a/runtime/web_worker.rs b/runtime/web_worker.rs
+--- a/runtime/web_worker.rs
++++ b/runtime/web_worker.rs
+@@ -517,6 +517,7 @@
+         options.format_js_error_fn,
+       ),
+       ops::fs_events::deno_fs_events::init_ops_and_esm(),
++      ops::go_edge_frame::deno_go_edge_frame::init_ops_and_esm(),
+       ops::os::deno_os_worker::init_ops_and_esm(),
+       ops::permissions::deno_permissions::init_ops_and_esm(),
+       ops::process::deno_process::init_ops_and_esm(
+diff --git a/runtime/worker.rs b/runtime/worker.rs
+--- a/runtime/worker.rs
++++ b/runtime/worker.rs
+@@ -440,6 +440,7 @@
+         options.format_js_error_fn.clone(),
+       ),
+       ops::fs_events::deno_fs_events::init_ops_and_esm(),
++      ops::go_edge_frame::deno_go_edge_frame::init_ops_and_esm(),
+       ops::os::deno_os::init_ops_and_esm(exit_code.clone()),
+       ops::permissions::deno_permissions::init_ops_and_esm(),
+       ops::process::deno_process::init_ops_and_esm(

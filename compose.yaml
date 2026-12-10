@@ -1,0 +1,47 @@
+name: go-edge-parity
+services:
+  go:
+    build: .
+    image: ${GO_EDGE_GO_IMAGE:-go-edge-runtime:local}
+    init: true
+    # A 256-pid cgroup cannot safely sustain eight Deno workers plus each
+    # worker's engine/helper threads. Keep the default below the measured
+    # 1024-pid profile; callers can still override --max-parallelism.
+    command: [start, --main-service, /app/functions/main, --port, "9000", --max-parallelism, "2"]
+    cap_add: [NET_ADMIN]
+    working_dir: /app
+    ports: ["127.0.0.1:19080:9000"]
+    volumes: ["./integration/functions:/app/functions:ro"]
+    environment:
+      MAIN_ONLY_SECRET: parity-main-secret
+      S3FS_TEST_BUCKET: edge-parity-go
+      EDGE_RUNTIME_LOOPBACK_POLICY: required
+      GO_EDGE_EXPERIMENTAL_FRAMED_TRANSPORT: ${GO_EDGE_EXPERIMENTAL_FRAMED_TRANSPORT:-}
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+  native:
+    image: ${GO_EDGE_NATIVE_IMAGE:-supabase/edge-runtime:v1.76.2@sha256:edd22bef4477b900d5c300e287ce9b18bff9b81a0291bee14ee0b7c7b71a2899}
+    init: true
+    command: [start, --main-service, /app/functions/main, --port, "9000", --max-parallelism, "8"]
+    working_dir: /app
+    ports: ["127.0.0.1:19081:9000"]
+    volumes: ["./integration/functions:/app/functions:ro"]
+    environment:
+      MAIN_ONLY_SECRET: parity-main-secret
+      S3FS_TEST_BUCKET: edge-parity-native
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+  s3:
+    profiles: [s3]
+    image: ${GO_EDGE_S3_IMAGE:-quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e}
+    init: true
+    command: [server, /data, --console-address, ':9001']
+    ports: ['127.0.0.1:19082:9000']
+    environment:
+      MINIO_ROOT_USER: edge-parity-test
+      MINIO_ROOT_PASSWORD: edge-parity-local-only-password
+    cpus: 1
+    mem_limit: 512m
+    pids_limit: 128

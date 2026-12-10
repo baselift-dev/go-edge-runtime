@@ -1,0 +1,187 @@
+diff --git a/inspector.rs b/inspector.rs
+index 41cda59..3de76e1 100644
+--- a/inspector.rs
++++ b/inspector.rs
+@@ -334,6 +334,10 @@ impl JsRuntimeInspector {
+           );
+           let prev = sessions.handshake.replace(session);
+           assert!(prev.is_none());
++          // Poll the new handshake before deciding whether to park. Its
++          // inbound receiver has no waker until the first poll, so parking
++          // here can otherwise lose the first debugger command forever.
++          continue;
+         }
+ 
+         // Poll established sessions.
+@@ -394,6 +398,17 @@ impl JsRuntimeInspector {
+   /// This function blocks the thread until at least one inspector client has
+   /// established a websocket connection.
+   pub fn wait_for_session(&mut self) {
++    self.wait_for_session_with_ready(|| {});
++  }
++
++  /// As [`Self::wait_for_session`], invoking `ready` after the blocking state
++  /// is installed and before the first session poll.
++  pub fn wait_for_session_with_ready<F>(&mut self, ready: F)
++  where
++    F: FnOnce(),
++  {
++    self.flags.get_mut().waiting_for_session = true;
++    ready();
+     loop {
+       match self.sessions.get_mut().established.iter_mut().next() {
+         Some(_session) => {
+@@ -401,7 +416,6 @@ impl JsRuntimeInspector {
+           break;
+         }
+         None => {
+-          self.flags.get_mut().waiting_for_session = true;
+           let _ = self.poll_sessions(None).unwrap();
+         }
+       };
+@@ -415,11 +429,23 @@ impl JsRuntimeInspector {
+   /// Frontend must send "Runtime.runIfWaitingForDebugger" message to resume
+   /// execution.
+   pub fn wait_for_session_and_break_on_next_statement(&mut self) {
++    self.wait_for_session_and_break_on_next_statement_with_ready(|| {});
++  }
++
++  /// As [`Self::wait_for_session_and_break_on_next_statement`], invoking
++  /// `ready` after the blocking state is installed and before the first poll.
++  pub fn wait_for_session_and_break_on_next_statement_with_ready<F>(
++    &mut self,
++    ready: F,
++  ) where
++    F: FnOnce(),
++  {
++    self.flags.get_mut().waiting_for_session = true;
++    ready();
+     loop {
+       match self.sessions.get_mut().established.iter_mut().next() {
+         Some(session) => break session.break_on_next_statement(),
+         None => {
+-          self.flags.get_mut().waiting_for_session = true;
+           let _ = self.poll_sessions(None).unwrap();
+         }
+       };
+diff --git a/modules/map.rs b/modules/map.rs
+index 5a220b3..fd5f3af 100644
+--- a/modules/map.rs
++++ b/modules/map.rs
+@@ -140,6 +140,9 @@ pub(crate) struct ModuleMap {
+   pending_dyn_mod_evaluations: RefCell<Vec<DynImportModEvaluate>>,
+   pending_dyn_mod_evaluations_pending: Cell<bool>,
+   pending_mod_evaluation: Cell<bool>,
++  go_edge_runtime_init_active: Cell<bool>,
++  go_edge_runtime_init_armed: Cell<bool>,
++  go_edge_runtime_init_used: Cell<bool>,
+   code_cache_ready_futs:
+     RefCell<FuturesUnordered<Pin<Box<CodeCacheReadyFuture>>>>,
+   pending_code_cache_ready: Cell<bool>,
+@@ -225,6 +228,9 @@ impl ModuleMap {
+       pending_dyn_mod_evaluations: Default::default(),
+       pending_dyn_mod_evaluations_pending: Default::default(),
+       pending_mod_evaluation: Default::default(),
++      go_edge_runtime_init_active: Default::default(),
++      go_edge_runtime_init_armed: Default::default(),
++      go_edge_runtime_init_used: Default::default(),
+       code_cache_ready_futs: Default::default(),
+       pending_code_cache_ready: Default::default(),
+       module_waker: Default::default(),
+@@ -232,6 +238,60 @@ impl ModuleMap {
+     }
+   }
+ 
++  pub(crate) fn install_go_edge_runtime_init(
++    &self,
++    scope: &mut v8::HandleScope,
++  ) {
++    let global = scope.get_current_context().global(scope);
++    let name = v8::String::new(scope, "__go_edge_begin_runtime_init").unwrap();
++    let function = v8::Function::new(scope, Self::go_edge_begin_runtime_init)
++      .unwrap();
++    assert_eq!(
++      global.define_own_property(
++        scope,
++        name.into(),
++        function.into(),
++        v8::PropertyAttribute::DONT_ENUM,
++      ),
++      Some(true),
++    );
++    let name = v8::String::new(scope, "__go_edge_is_runtime_init").unwrap();
++    let function = v8::Function::new(scope, Self::go_edge_is_runtime_init)
++      .unwrap();
++    assert_eq!(
++      global.define_own_property(
++        scope,
++        name.into(),
++        function.into(),
++        v8::PropertyAttribute::DONT_ENUM,
++      ),
++      Some(true),
++    );
++  }
++
++  fn go_edge_begin_runtime_init(
++    scope: &mut v8::HandleScope,
++    _args: v8::FunctionCallbackArguments,
++    _rv: v8::ReturnValue,
++  ) {
++    let module_map = JsRealm::module_map_from(scope);
++    if module_map.go_edge_runtime_init_used.replace(true) {
++      throw_type_error(scope, "runtime initialization boundary already used");
++      return;
++    }
++    module_map.go_edge_runtime_init_active.set(true);
++    module_map.go_edge_runtime_init_armed.set(true);
++  }
++
++  fn go_edge_is_runtime_init(
++    scope: &mut v8::HandleScope,
++    _args: v8::FunctionCallbackArguments,
++    mut rv: v8::ReturnValue,
++  ) {
++    let module_map = JsRealm::module_map_from(scope);
++    rv.set_bool(module_map.go_edge_runtime_init_active.get());
++  }
++
+   pub(crate) fn update_with_snapshotted_data(
+     &self,
+     scope: &mut v8::HandleScope,
+@@ -1349,6 +1409,12 @@ impl ModuleMap {
+ 
+     let module = v8::Local::new(tc_scope, &module_handle);
+     let maybe_value = module.evaluate(tc_scope);
++    // Match an embedder's direct mod_evaluate boundary: application code and
++    // its immediate microtasks execute while active, then later event-loop
++    // continuations observe the lowered state.
++    if self.go_edge_runtime_init_armed.replace(false) {
++      self.go_edge_runtime_init_active.set(false);
++    }
+ 
+     // Update status after evaluating.
+     let status = module.get_status();
+diff --git a/runtime/jsruntime.rs b/runtime/jsruntime.rs
+index e6b2ffc..23089a5 100644
+--- a/runtime/jsruntime.rs
++++ b/runtime/jsruntime.rs
+@@ -2354,6 +2354,18 @@ impl JsRuntime {
+   /// information.
+   ///
+   /// This function panics if module has not been instantiated.
++  /// Installs the private one-shot boundary used by the Go host's trusted
++  /// wrapper before it evaluates the application as a dynamic side module.
++  pub fn install_go_edge_runtime_init(&mut self) {
++    let isolate = &mut self.inner.v8_isolate;
++    let realm = &self.inner.main_realm;
++    let scope = &mut realm.handle_scope(isolate);
++    realm
++      .0
++      .module_map
++      .install_go_edge_runtime_init(scope);
++  }
++
+   pub fn mod_evaluate(
+     &mut self,
+     id: ModuleId,

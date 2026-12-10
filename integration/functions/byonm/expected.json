@@ -1,0 +1,64 @@
+{
+  "simple": {
+    "value": "offline-byonm"
+  },
+  "mapped": {
+    "value": "offline-byonm",
+    "root": "root",
+    "scope": "scope"
+  },
+  "packages": {
+    "value": "nested-two",
+    "extra": "subpath",
+    "asset": "package asset\n"
+  },
+  "workspace": {
+    "value": "offline-byonm",
+    "lib": "workspace"
+  },
+  "symlink": {
+    "value": "symlink"
+  },
+  "visibility": {
+    "byKind": {
+      "main": {
+        "value": "offline-byonm",
+        "package": true,
+        "directory": [
+          "index.js",
+          "package.json"
+        ],
+        "source": true,
+        "host": false
+      },
+      "user": {
+        "value": "offline-byonm",
+        "package": true,
+        "directory": [
+          "index.js",
+          "package.json"
+        ],
+        "source": "NotFound",
+        "host": "NotFound"
+      }
+    }
+  },
+  "static": {
+    "byKind": {
+      "main": {
+        "value": "offline-byonm",
+        "text": "NotFound",
+        "bytes": "NotFound"
+      },
+      "user": {
+        "value": "offline-byonm",
+        "text": "byonm-static\n",
+        "bytes": [
+          0,
+          3,
+          255
+        ]
+      }
+    }
+  }
+}
